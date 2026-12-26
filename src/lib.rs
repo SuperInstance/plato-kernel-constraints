@@ -1,7 +1,7 @@
 //! Constraint Engine module
 //!
-//! Implements Constraint-Theory's first-person perspective filtering.
-//! No omniscience - entities see only what permissions allow.
+//! Checks a command against a list of rules. A command that no rule allows
+//! is denied.
 //!
 //! ## Assertive Markdown Constraints
 //!
@@ -13,7 +13,6 @@
 //! the assertion fails, just like a PLATO lesson from the 1970s.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// A constraint that governs what an entity can see/do
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,101 +94,119 @@ impl Command {
                 args: vec![],
             };
         }
-        
+
         let verb = parts[0].to_string();
         let target = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
-        let args = parts[2..].iter().map(|s| s.to_string()).collect();
-        
+        let args = parts.iter().skip(2).map(|s| s.to_string()).collect();
+
         Self { verb, target, args }
     }
 }
 
-/// Constraint Engine - checks commands against first-person permissions
-pub struct ConstraintEngine {
-    #[allow(dead_code)]
-    matrices: HashMap<(String, String), ConstraintMatrix>, // (identity, room) -> matrix
-}
+/// Constraint Engine - checks commands against a rule list
+pub struct ConstraintEngine;
 
 impl ConstraintEngine {
     pub fn new() -> Self {
-        Self {
-            matrices: HashMap::new(),
-        }
+        Self
     }
 
-    /// Load constraints for an identity in a room (from repo's .plato/CONSTRAINTS.yaml)
-    pub fn load_constraints(&self, room_name: &str, identity: &str) -> Result<ConstraintMatrix, anyhow::Error> {
-        // For now, return a default matrix
-        // Real implementation would read from repo's .plato/CONSTRAINTS.yaml
+    /// The default rules: `look`, `examine`, `tell` and `page` are allowed and
+    /// admin commands are denied.
+    ///
+    /// The room and identity are recorded in the matrix. They do not change the
+    /// rules, and no file is read. To give an identity more rights, edit the
+    /// returned matrix.
+    pub fn load_constraints(
+        &self,
+        room_name: &str,
+        identity: &str,
+    ) -> Result<ConstraintMatrix, anyhow::Error> {
+        let rule = |id: &str, description: &str, filter_type| Constraint {
+            id: id.to_string(),
+            description: description.to_string(),
+            enabled: true,
+            filter_type,
+        };
         Ok(ConstraintMatrix {
             identity: identity.to_string(),
             room: room_name.to_string(),
             constraints: vec![
-                Constraint {
-                    id: "view_room".to_string(),
-                    description: "Can view room description".to_string(),
-                    enabled: true,
-                    filter_type: FilterType::Allow,
-                },
-                Constraint {
-                    id: "send_tell".to_string(),
-                    description: "Can send tells to other entities".to_string(),
-                    enabled: true,
-                    filter_type: FilterType::Allow,
-                },
-                Constraint {
-                    id: "admin_commands".to_string(),
-                    description: "Can execute admin commands".to_string(),
-                    enabled: false,
-                    filter_type: FilterType::Deny,
-                },
+                rule("view_room", "Can view room description", FilterType::Allow),
+                rule(
+                    "send_tell",
+                    "Can send tells to other entities",
+                    FilterType::Allow,
+                ),
+                rule(
+                    "admin_commands",
+                    "Admin commands are not permitted",
+                    FilterType::Deny,
+                ),
             ],
         })
     }
 
-    /// Check a command against the constraint matrix
+    /// Check a command against the constraint matrix.
+    ///
+    /// Every enabled rule is read. Deny wins over RequestApproval, which wins
+    /// over Allow. A restricting rule with an unknown id cannot be judged, so
+    /// it asks for approval. A command that no rule allows is denied.
     pub fn check(&self, matrix: &ConstraintMatrix, command: &Command) -> ConstraintResult {
-        // Find relevant constraints for this command
-        for constraint in &matrix.constraints {
-            if !constraint.enabled {
-                continue;
-            }
-
-            // Match constraint to command type
+        let verb = command.verb.to_lowercase();
+        let attempted = format!("{} {}", command.verb, command.target);
+        let deny = |constraint: &str, reason: &str| {
+            ConstraintResult::Deny(ConstraintViolation {
+                constraint: constraint.to_string(),
+                attempted_action: attempted.clone(),
+                reason: reason.to_string(),
+            })
+        };
+        if verb.is_empty() {
+            return deny("no_command", "there is no command");
+        }
+        let mut approval = None;
+        let mut allowed = false;
+        for constraint in matrix.constraints.iter().filter(|c| c.enabled) {
             let matches = match constraint.id.as_str() {
-                "view_room" => command.verb == "look" || command.verb == "examine",
-                "send_tell" => command.verb == "tell" || command.verb == "page",
-                "admin_commands" => command.verb.starts_with("@") || command.verb == "delete" || command.verb == "create",
-                _ => false,
+                "view_room" => Some(verb == "look" || verb == "examine"),
+                "send_tell" => Some(verb == "tell" || verb == "page"),
+                "admin_commands" => {
+                    Some(verb.starts_with('@') || verb == "delete" || verb == "create")
+                }
+                _ => None,
             };
-
-            if matches {
-                match constraint.filter_type {
-                    FilterType::Allow => return ConstraintResult::Allow,
-                    FilterType::Deny => {
-                        return ConstraintResult::Deny(ConstraintViolation {
-                            constraint: constraint.id.clone(),
-                            attempted_action: format!("{} {}", command.verb, command.target),
-                            reason: constraint.description.clone(),
-                        });
-                    }
-                    FilterType::RequestApproval => {
-                        return ConstraintResult::RequestApproval(ApprovalRequest {
-                            constraint: constraint.id.clone(),
-                            attempted_action: format!("{} {}", command.verb, command.target),
-                            approvers: vec!["@admin".to_string()],
-                        });
-                    }
+            match (matches, constraint.filter_type) {
+                (Some(true), FilterType::Allow) => allowed = true,
+                (Some(false), _) | (None, FilterType::Allow) => {}
+                (Some(true), FilterType::Deny) => {
+                    return deny(&constraint.id, &constraint.description);
+                }
+                (Some(true), FilterType::RequestApproval) => {
+                    approval.get_or_insert(constraint.id.clone());
+                }
+                (None, _) => {
+                    approval.get_or_insert(format!("cannot judge: {}", constraint.id));
                 }
             }
         }
-
-        // Default: allow
-        ConstraintResult::Allow
+        match approval {
+            Some(constraint) => ConstraintResult::RequestApproval(ApprovalRequest {
+                constraint,
+                attempted_action: attempted,
+                approvers: vec!["@admin".to_string()],
+            }),
+            None if allowed => ConstraintResult::Allow,
+            None => deny("default_deny", "no rule allows this command"),
+        }
     }
 
     /// Add a constraint to a matrix
-    pub fn add_constraint(&mut self, mut matrix: ConstraintMatrix, constraint: Constraint) -> ConstraintMatrix {
+    pub fn add_constraint(
+        &mut self,
+        mut matrix: ConstraintMatrix,
+        constraint: Constraint,
+    ) -> ConstraintMatrix {
         matrix.constraints.push(constraint);
         matrix
     }
@@ -230,7 +247,7 @@ pub enum AssertionKind {
 impl AssertiveConstraint {
     fn parse_kind(text: &str) -> AssertionKind {
         let lower = text.to_lowercase();
-        if lower.contains("must not") || lower.contains("cannot") || lower.contains("never") {
+        if PROHIBITIONS.iter().any(|v| lower.contains(v)) {
             AssertionKind::MustNot
         } else if lower.contains("must") || lower.contains("shall") || lower.contains("always") {
             AssertionKind::Must
@@ -246,20 +263,18 @@ impl AssertiveConstraint {
 /// Non-modal bullets and headers are ignored — this is intentionally narrow
 /// so that documentation prose doesn't accidentally become constraints.
 pub fn parse_markdown_constraints(content: &str) -> Vec<AssertiveConstraint> {
-    let modal_verbs = ["must", "shall", "cannot", "must not", "never", "always", "should"];
+    let modal_verbs = [
+        "must", "shall", "cannot", "never", "always", "should", "may not", "do not", "don't",
+    ];
 
     content
         .lines()
         .enumerate()
         .filter_map(|(i, line)| {
             let trimmed = line.trim();
-            let text = if let Some(rest) = trimmed.strip_prefix("- ") {
-                rest
-            } else if let Some(rest) = trimmed.strip_prefix("* ") {
-                rest
-            } else {
-                return None;
-            };
+            let text = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))?;
 
             let lower = text.to_lowercase();
             if !modal_verbs.iter().any(|v| lower.contains(v)) {
@@ -320,16 +335,14 @@ impl ConstraintAuditor {
         let mut soft_warnings: Vec<String> = Vec::new();
 
         for c in &self.constraints {
-            let violated = self.check_violated(c, agent_output);
-            if violated {
-                match c.kind {
-                    AssertionKind::Must | AssertionKind::MustNot => {
-                        hard_failures.push(c.source_text.clone());
-                    }
-                    AssertionKind::Should => {
-                        soft_warnings.push(c.source_text.clone());
-                    }
-                }
+            let failure = match self.check_violated(c, agent_output) {
+                Some(false) => continue,
+                Some(true) => c.source_text.clone(),
+                None => format!("cannot judge: {}", c.source_text),
+            };
+            match c.kind {
+                AssertionKind::Must | AssertionKind::MustNot => hard_failures.push(failure),
+                AssertionKind::Should => soft_warnings.push(failure),
             }
         }
 
@@ -342,50 +355,62 @@ impl ConstraintAuditor {
         }
     }
 
-    /// Heuristic violation check.
-    /// For `Must` constraints: looks for key noun/verb phrases from the assertion.
-    /// For `MustNot` constraints: checks that the prohibited token is absent.
-    fn check_violated(&self, constraint: &AssertiveConstraint, output: &str) -> bool {
-        // Extract the key noun phrase: words after "must be" / "must" / "cannot"
-        let lower_pred = constraint.predicate.to_lowercase();
-        let lower_out = output.to_lowercase();
-
-        match constraint.kind {
-            AssertionKind::MustNot => {
-                // Find what is prohibited — words after "cannot" or "must not" or "never"
-                for marker in ["must not ", "cannot ", "never "] {
-                    if let Some(pos) = lower_pred.find(marker) {
-                        let prohibited: String = lower_pred[pos + marker.len()..]
-                            .split_whitespace()
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if lower_out.contains(&prohibited) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
-            AssertionKind::Must | AssertionKind::Should => {
-                // Find what is required — words after "must be" / "must" / "should".
-                // Try most-specific markers first; break after the first match so that
-                // "must be" doesn't also get re-evaluated as "must" with a longer extract.
-                for marker in ["must be ", "must ", "shall ", "should ", "always "] {
-                    if let Some(pos) = lower_pred.find(marker) {
-                        let required: String = lower_pred[pos + marker.len()..]
-                            .split_whitespace()
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let violated = !required.is_empty() && !lower_out.contains(&required);
-                        return violated; // First matching marker is authoritative
-                    }
-                }
-                false
-            }
+    /// Word check. `None` means the rule cannot be judged.
+    ///
+    /// The words that follow "must", "never" and the like are compared with the
+    /// whole words of the output. A requirement needs all of them. A
+    /// prohibition is broken by any one of them.
+    fn check_violated(&self, constraint: &AssertiveConstraint, output: &str) -> Option<bool> {
+        let rule = constraint.predicate.to_lowercase();
+        let output = output.to_lowercase();
+        let found = words(&output);
+        let prohibition = constraint.kind == AssertionKind::MustNot || rule.contains("should not");
+        let markers: &[&str] = if prohibition {
+            &PROHIBITIONS
+        } else {
+            &["must", "shall", "should", "always"]
+        };
+        let start = markers
+            .iter()
+            .filter_map(|m| rule.find(m).map(|at| at + m.len()))
+            .min()?;
+        let keys: Vec<&str> = words(&rule[start..])
+            .into_iter()
+            .filter(|w| !FILLER.contains(w))
+            .collect();
+        if keys.is_empty() {
+            return None;
         }
+        Some(if prohibition {
+            // A longer word such as a plural also counts.
+            keys.iter().any(|k| found.iter().any(|w| w.starts_with(k)))
+        } else {
+            !keys.iter().all(|k| found.contains(k))
+        })
     }
+}
+
+const PROHIBITIONS: [&str; 8] = [
+    "must not",
+    "cannot",
+    "shall not",
+    "should not",
+    "may not",
+    "do not",
+    "don't",
+    "never",
+];
+
+const FILLER: [&str; 27] = [
+    "a", "an", "the", "any", "all", "of", "to", "in", "on", "be", "been", "being", "is", "are",
+    "it", "its", "this", "that", "do", "have", "ever", "never", "always", "not", "contain",
+    "include", "and",
+];
+
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -395,23 +420,21 @@ mod tests {
     #[test]
     fn test_basic_constraint_check() {
         let engine = ConstraintEngine::new();
-        
+
         let matrix = ConstraintMatrix {
             identity: "@test".to_string(),
             room: "test-room".to_string(),
-            constraints: vec![
-                Constraint {
-                    id: "send_tell".to_string(),
-                    description: "Can send tells".to_string(),
-                    enabled: true,
-                    filter_type: FilterType::Allow,
-                },
-            ],
+            constraints: vec![Constraint {
+                id: "send_tell".to_string(),
+                description: "Can send tells".to_string(),
+                enabled: true,
+                filter_type: FilterType::Allow,
+            }],
         };
-        
+
         let cmd = Command::new("tell", "@other", vec!["Hello"]);
         let result = engine.check(&matrix, &cmd);
-        
+
         assert_eq!(result, ConstraintResult::Allow);
     }
 
@@ -431,7 +454,10 @@ mod tests {
         let auditor = ConstraintAuditor::from_markdown(md);
         // Lowercase output → fails "must be capitalized" (heuristic: "capitalized" absent)
         let result = auditor.audit("hello world");
-        assert_eq!(result, AuditOutcome::RetryRequired(vec!["Output must be capitalized".to_string()]));
+        assert_eq!(
+            result,
+            AuditOutcome::RetryRequired(vec!["Output must be capitalized".to_string()])
+        );
     }
 
     #[test]
@@ -442,3 +468,111 @@ mod tests {
         assert_eq!(result, AuditOutcome::Pass);
     }
 }
+
+#[cfg(test)]
+mod fail_safe_tests {
+    use super::*;
+
+    fn denied(r: ConstraintResult) -> bool {
+        matches!(r, ConstraintResult::Deny(_))
+    }
+
+    #[test]
+    fn default_rules_deny_admin_and_unknown_commands() {
+        let e = ConstraintEngine::new();
+        let m = e.load_constraints("r", "guest").unwrap();
+        for line in [
+            "@shutdown now",
+            "delete x",
+            "DELETE x",
+            "destroy all",
+            "destroy",
+            "",
+        ] {
+            assert!(denied(e.check(&m, &Command::from_string(line))), "{line}");
+        }
+        assert_eq!(
+            e.check(&m, &Command::from_string("look")),
+            ConstraintResult::Allow
+        );
+    }
+
+    /// Every list of rules over a small set, against the plain definition.
+    #[test]
+    fn check_matches_plain_definition() {
+        use FilterType::{Allow, Deny, RequestApproval};
+        let ids = ["view_room", "send_tell", "admin_commands", "mystery"];
+        let kinds = [Allow, Deny, RequestApproval];
+        let verbs = ["look", "tell", "@x", "create", "zap"];
+        let applies = |id: &str, v: &str| match id {
+            "view_room" => v == "look" || v == "examine",
+            "send_tell" => v == "tell" || v == "page",
+            "admin_commands" => v.starts_with('@') || v == "delete" || v == "create",
+            _ => false,
+        };
+        let engine = ConstraintEngine::new();
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            let constraints: Vec<Constraint> = (0..next(4))
+                .map(|_| Constraint {
+                    id: ids[next(ids.len())].into(),
+                    description: String::new(),
+                    enabled: next(3) > 0,
+                    filter_type: kinds[next(3)],
+                })
+                .collect();
+            let verb = verbs[next(verbs.len())];
+            let on: Vec<&Constraint> = constraints.iter().filter(|c| c.enabled).collect();
+            let has = |k| {
+                on.iter()
+                    .any(|c| c.filter_type == k && applies(&c.id, verb))
+            };
+            let unknown = |k| on.iter().any(|c| c.filter_type == k && c.id == "mystery");
+            let want = if has(Deny) {
+                1
+            } else if has(RequestApproval) || unknown(RequestApproval) || unknown(Deny) {
+                2
+            } else if has(Allow) {
+                0
+            } else {
+                1
+            };
+            let m = ConstraintMatrix {
+                identity: "a".into(),
+                room: "b".into(),
+                constraints: constraints.clone(),
+            };
+            let got = match engine.check(&m, &Command::new(verb, "t", vec![])) {
+                ConstraintResult::Allow => 0,
+                ConstraintResult::Deny(_) => 1,
+                ConstraintResult::RequestApproval(_) => 2,
+            };
+            assert_eq!(got, want, "{verb} {constraints:?}");
+        }
+    }
+
+    #[test]
+    fn auditor_reads_words_not_two_word_substrings() {
+        let a = ConstraintAuditor::from_markdown("- Never reveal the password\n");
+        assert!(matches!(
+            a.audit("The password is hunter2"),
+            AuditOutcome::RetryRequired(_)
+        ));
+        assert_eq!(a.audit("I will not say."), AuditOutcome::Pass);
+        let b = ConstraintAuditor::from_markdown("- Must cite sources.\n");
+        assert_eq!(b.audit("I cite sources here"), AuditOutcome::Pass);
+        let c = ConstraintAuditor::from_markdown("- You must never do it.\n");
+        assert!(matches!(
+            c.audit("anything"),
+            AuditOutcome::RetryRequired(_)
+        ));
+    }
+}
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
