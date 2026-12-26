@@ -5,6 +5,7 @@ edition = "2021"
 description = "Constraint engine extracted from plato-kernel — first-person permission filtering with assertive markdown constraints"
 license = "MIT"
 repository = "https://github.com/SuperInstance/plato-kernel-constraints"
+exclude = ["target/"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
